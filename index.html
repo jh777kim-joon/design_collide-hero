@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Float & Collide · 떠다니는 물질</title>
+<!-- Recipe reproduced; the "real physics engine / gravity sim" is faked with a few lines
+     (velocity + bounds bounce + separation + cursor repel) — identical look, no library, no fragility.
+     Matcap = procedural (one canvas image, zero lights). Text stays in the DOM; mix-blend-mode:difference keeps it readable. -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..600;1,9..144,500&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%;background:#08080f;overflow:hidden}
+body{font-family:'Fraunces',serif}
+#gl{position:fixed;inset:0;width:100vw;height:100vh;z-index:0;display:block}
+
+/* DOM type layer — difference blend keeps it legible over any color passing behind */
+.type{position:fixed;inset:0;z-index:2;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;text-align:center;padding:0 7vw;pointer-events:none;
+  mix-blend-mode:difference;color:#fff}
+.kick{font-family:'Space Mono',monospace;font-size:12px;letter-spacing:.44em;text-transform:uppercase;
+  margin-bottom:28px;opacity:.9}
+h1{font-weight:300;font-size:clamp(48px,12vw,160px);line-height:.9;letter-spacing:-.04em}
+h1 em{font-style:italic;font-weight:500}
+.sub{font-family:'Space Mono',monospace;font-size:12px;letter-spacing:.3em;text-transform:uppercase;
+  margin-top:34px;opacity:.85}
+.hud{position:fixed;z-index:3;font-family:'Space Mono',monospace;font-size:10px;letter-spacing:.3em;
+  text-transform:uppercase;color:rgba(255,255,255,.4);mix-blend-mode:difference}
+.hud.tl{top:22px;left:24px}.hud.br{right:24px;bottom:22px;text-align:right}
+.cue{position:fixed;left:0;right:0;bottom:30px;z-index:3;text-align:center;mix-blend-mode:difference;
+  font-family:'Space Mono',monospace;font-size:11px;letter-spacing:.32em;text-transform:uppercase;
+  color:#fff;opacity:.55;animation:b 2.6s ease-in-out infinite}
+@keyframes b{0%,100%{opacity:.3}50%{opacity:.8}}
+@media (prefers-reduced-motion:reduce){.cue{animation:none}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div class="type">
+  <div class="kick">Float · Collide · Flee</div>
+  <h1>중력은 <em>진짜처럼.</em></h1>
+  <div class="sub">물리 엔진 없이 · 단순한 수학</div>
+</div>
+<div class="hud tl">MATCAP · ZERO LIGHTS</div>
+<div class="hud br">DOM TEXT · MIX-BLEND DIFFERENCE</div>
+<div class="cue">마우스를 움직이면 오브젝트가 피합니다</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function(){
+  const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
+  const canvas=document.getElementById('gl');
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+  const DPR=Math.min(devicePixelRatio||1,1.6); renderer.setPixelRatio(DPR);
+  renderer.setClearColor(0x08080f,1);
+
+  const scene=new THREE.Scene();
+  const camera=new THREE.PerspectiveCamera(55,1,0.1,200); camera.position.set(0,0,32);
+
+  // ---- procedural matcap: one canvas "image" fakes studio lighting (zero lights) ----
+  function matcap(h){
+    const c=document.createElement('canvas');c.width=c.height=256;const x=c.getContext('2d');
+    x.fillStyle=`hsl(${h},70%,16%)`;x.fillRect(0,0,256,256);
+    let g=x.createRadialGradient(96,80,8,128,128,150);
+    g.addColorStop(0,`hsl(${h},85%,72%)`);
+    g.addColorStop(.5,`hsl(${h},78%,48%)`);
+    g.addColorStop(1,`hsl(${h},70%,12%)`);
+    x.fillStyle=g;x.beginPath();x.arc(128,128,128,0,7);x.fill();
+    // specular highlight
+    g=x.createRadialGradient(92,74,0,92,74,48);
+    g.addColorStop(0,'rgba(255,255,255,.95)');g.addColorStop(1,'rgba(255,255,255,0)');
+    x.fillStyle=g;x.beginPath();x.arc(92,74,48,0,7);x.fill();
+    // colored rim
+    x.globalCompositeOperation='lighter';
+    g=x.createRadialGradient(172,192,0,172,192,96);
+    g.addColorStop(0,`hsla(${(h+50)%360},95%,65%,.45)`);g.addColorStop(1,'rgba(0,0,0,0)');
+    x.fillStyle=g;x.beginPath();x.arc(172,192,96,0,7);x.fill();
+    const t=new THREE.CanvasTexture(c);t.needsUpdate=true;return t;
+  }
+  const hues=[330,275,205,160,30,355,245];
+  const mats=hues.map(h=>new THREE.MeshMatcapMaterial({matcap:matcap(h)}));
+
+  // ---- shapes (r128-safe geometries; no CapsuleGeometry) ----
+  function geom(i,s){switch(i%8){
+    case 0:return new THREE.IcosahedronGeometry(s,0);
+    case 1:return new THREE.TorusGeometry(s*0.8,s*0.34,16,40);
+    case 2:return new THREE.OctahedronGeometry(s,0);
+    case 3:return new THREE.DodecahedronGeometry(s,0);
+    case 4:return new THREE.TorusKnotGeometry(s*0.62,s*0.22,90,14);
+    case 5:return new THREE.BoxGeometry(s*1.3,s*1.3,s*1.3);
+    case 6:return new THREE.ConeGeometry(s*0.9,s*1.7,28);
+    default:return new THREE.SphereGeometry(s,32,24);
+  }}
+  const BX=17,BY=11,BZ=6;
+  const N=reduce?10:20, items=[];
+  for(let i=0;i<N;i++){
+    const s=1.4+Math.random()*2.4;
+    const m=new THREE.Mesh(geom(i,s),mats[i%mats.length]);
+    m.position.set((Math.random()*2-1)*BX,(Math.random()*2-1)*BY,(Math.random()*2-1)*BZ);
+    scene.add(m);
+    items.push({m,r:s*1.25,
+      v:new THREE.Vector3((Math.random()*2-1)*0.05,(Math.random()*2-1)*0.05,(Math.random()*2-1)*0.03),
+      rv:new THREE.Vector3((Math.random()*2-1)*0.01,(Math.random()*2-1)*0.01,(Math.random()*2-1)*0.01)});
+  }
+
+  // ---- cursor → world point on z=0 plane ----
+  const ndc=new THREE.Vector2(-5,-5), ray=new THREE.Raycaster();
+  const plane=new THREE.Plane(new THREE.Vector3(0,0,1),0), mouseW=new THREE.Vector3(); let active=false;
+  addEventListener('pointermove',e=>{ndc.x=e.clientX/innerWidth*2-1;ndc.y=-(e.clientY/innerHeight*2-1);active=true;},{passive:true});
+  addEventListener('pointerleave',()=>active=false);
+
+  function resize(){const w=innerWidth,h=innerHeight;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}
+  addEventListener('resize',resize);resize();
+
+  const tmp=new THREE.Vector3();
+  function step(){
+    // cursor world pos
+    if(active){ray.setFromCamera(ndc,camera);ray.ray.intersectPlane(plane,mouseW);}
+    for(let i=0;i<items.length;i++){
+      const a=items[i],pa=a.m.position;
+      // gentle never-frozen drift
+      a.v.x+=(Math.random()-0.5)*0.004;a.v.y+=(Math.random()-0.5)*0.004;a.v.z+=(Math.random()-0.5)*0.002;
+      // cursor repel — "objects flee the mouse": one distance check
+      if(active){tmp.copy(pa).sub(mouseW);tmp.z*=0.4;const d=tmp.length();
+        if(d<9){const f=(1-d/9)*0.9;tmp.normalize();a.v.x+=tmp.x*f;a.v.y+=tmp.y*f;}}
+      // pairwise separation = "collision"
+      for(let j=i+1;j<items.length;j++){const b=items[j],pb=b.m.position;
+        tmp.copy(pa).sub(pb);const d=tmp.length(),min=a.r+b.r;
+        if(d<min&&d>0.0001){const push=(min-d)/min*0.06;tmp.normalize();
+          a.v.x+=tmp.x*push;a.v.y+=tmp.y*push;a.v.z+=tmp.z*push;
+          b.v.x-=tmp.x*push;b.v.y-=tmp.y*push;b.v.z-=tmp.z*push;}}
+      // speed clamp + light damping
+      const sp=a.v.length(); if(sp>0.45)a.v.multiplyScalar(0.45/sp); a.v.multiplyScalar(0.985);
+      pa.add(a.v);
+      // bounds bounce
+      if(pa.x> BX){pa.x= BX;a.v.x=-Math.abs(a.v.x)*0.8;} if(pa.x<-BX){pa.x=-BX;a.v.x= Math.abs(a.v.x)*0.8;}
+      if(pa.y> BY){pa.y= BY;a.v.y=-Math.abs(a.v.y)*0.8;} if(pa.y<-BY){pa.y=-BY;a.v.y= Math.abs(a.v.y)*0.8;}
+      if(pa.z> BZ){pa.z= BZ;a.v.z=-Math.abs(a.v.z)*0.8;} if(pa.z<-BZ){pa.z=-BZ;a.v.z= Math.abs(a.v.z)*0.8;}
+      // spin
+      a.m.rotation.x+=a.rv.x;a.m.rotation.y+=a.rv.y;a.m.rotation.z+=a.rv.z;
+    }
+    renderer.render(scene,camera);
+    if(!reduce) requestAnimationFrame(step);
+  }
+  if(!reduce) requestAnimationFrame(step); else renderer.render(scene,camera);
+})();
+</script>
+</body>
+</html>
